@@ -8,29 +8,34 @@ goes to /output/<id>.out.  With no /input file (local sample check) the
 program reads stdin and writes stdout instead.
 
 Method, per map:
-  * numbers are parsed in one streaming pass (map(int, data.split())),
-    so no token list is materialised;
+  * numbers are parsed in one streaming pass (map(int, data.split()));
   * roads are packed into one int each, (w << 13) | v, in adjacency
     lists -- except dense small maps (M > 2*N*N), where a min-weight
-    matrix first collapses parallel roads;
+    matrix first collapses parallel roads.  Self-roads are kept: they
+    can never relax a settled node, and skipping the u != v test in
+    the per-road loop is measurably faster;
   * Dijkstra from all hubs at once.  When every road is short
-    (max weight <= 16, which covers the zero-length maps) a circular
-    Dial bucket queue replaces the heap; otherwise heap entries are
-    packed ints, (distance << 13) | node, since N <= 5000 < 8192.
-    With that packing a relaxation is one addition: the candidate
-    heap entry for road e out of a node settled at distance d is
-    (d << 13) + e, whose low 13 bits are v and whose remaining bits
-    are d + w (v < 8192, so the addition never carries into them).
+    (max weight <= 255, which covers the zero-length maps) a circular
+    Dial bucket queue replaces the heap, with a small heap of the
+    distances whose bucket is non-empty so empty distance steps are
+    jumped over instead of scanned; otherwise heap entries are packed
+    ints, (distance << 13) | node, since N <= 5000 < 8192.  With that
+    packing a relaxation is one addition: the candidate heap entry
+    for road e out of a node settled at distance d is (d << 13) + e,
+    whose low 13 bits are v and whose remaining bits are d + w
+    (v < 8192, so the addition never carries into them).
+  * The cyclic garbage collector is disabled: the program builds
+    many short-lived lists and no reference cycles, so collection
+    passes are pure overhead in a one-shot grading run.
 """
 
+import gc
 import sys
 from itertools import islice
 from posix import listdir
+from _heapq import heapify, heappop, heappush
 
-try:
-    from _heapq import heapify, heappop, heappush
-except ImportError:  # pragma: no cover - _heapq is a CPython builtin
-    from heapq import heapify, heappop, heappush
+gc.disable()
 
 INF = 1 << 62
 
@@ -57,81 +62,71 @@ def solve(data):
             mat = [[big] * n for _ in range(n)]
             edges = islice(it, 3 * m)
             for u, v, w in zip(edges, edges, edges):
-                if u != v:
-                    row = mat[u]
-                    if w < row[v]:
-                        row[v] = w
-                        if w > maxw:
-                            maxw = w
+                row = mat[u]
+                if w < row[v]:
+                    row[v] = w
+                    if w > maxw:
+                        maxw = w
             adj = [[(w << 13) | v for v, w in enumerate(row) if w < big]
                    for row in mat]
         else:
             adj = [[] for _ in range(n)]
             if m:
                 edges = islice(it, 3 * m)
-                if m > n:
-                    # Pre-bind each adjacency list's append method so
-                    # the per-road loop skips the attribute lookup in
-                    # adj[u].append(...).  Only worth building the
-                    # table when there are more roads than nodes.
-                    appends = [lst.append for lst in adj]
-                    for u, v, w in zip(edges, edges, edges):
-                        if u != v:
-                            appends[u]((w << 13) | v)
-                            if w > maxw:
-                                maxw = w
-                else:
-                    for u, v, w in zip(edges, edges, edges):
-                        if u != v:
-                            adj[u].append((w << 13) | v)
-                            if w > maxw:
-                                maxw = w
+                # Plain adj[u].append beat a pre-bound appends table
+                # in paired benchmarks (building the table of bound
+                # methods costs more than the attribute lookups).
+                for u, v, w in zip(edges, edges, edges):
+                    adj[u].append((w << 13) | v)
+                    if w > maxw:
+                        maxw = w
         dist = [INF] * n
         for h in hubs:
             dist[h] = 0
         count = 0
         total = 0
-        if maxw <= 16:
+        if maxw <= 255:
             # Dial's algorithm: tentative distances always lie within
-            # [cur, cur + maxw], so a circular bucket array suffices.
+            # [cur, cur + maxw], so a circular bucket array of width
+            # maxw + 1 suffices and each bucket holds one distance.
+            # A small heap of distances with a non-empty bucket lets
+            # cur jump over empty steps (a long chain of short roads
+            # would otherwise scan every integer distance).
             width = maxw + 1
             buckets = [[] for _ in range(width)]
             # hubs is not needed after dist is seeded, so hand the
             # list itself to bucket 0 instead of copying it (the
             # bucket is cleared in place below).
             buckets[0] = hubs
-            bapp = [b.append for b in buckets]
-            pending = s
-            cur = 0
-            idx = 0
-            while pending:
+            active = [0]
+            while active:
+                cur = pop(active)
+                idx = cur % width
                 bucket = buckets[idx]
-                if bucket:
-                    for u in bucket:
-                        pending -= 1
-                        if dist[u] != cur:
-                            continue  # stale entry, already improved
-                        dist[u] = -1  # settled; nothing can improve it
-                        count += 1
-                        total += cur
-                        for e in adj[u]:
-                            v = e & 8191
-                            w = e >> 13
-                            nd = cur + w
-                            if nd < dist[v]:
-                                dist[v] = nd
-                                j = idx + w
-                                if j >= width:
-                                    j -= width
-                                bapp[j](v)
-                                pending += 1
-                    bucket.clear()
-                    if count == n:
-                        break
-                cur += 1
-                idx += 1
-                if idx == width:
-                    idx = 0
+                if not bucket:
+                    continue
+                for u in bucket:
+                    if dist[u] != cur:
+                        continue  # stale entry, already improved
+                    dist[u] = -1  # settled; nothing can improve it
+                    count += 1
+                    total += cur
+                    for e in adj[u]:
+                        v = e & 8191
+                        w = e >> 13
+                        nd = cur + w
+                        if nd < dist[v]:
+                            dist[v] = nd
+                            j = idx + w
+                            if j >= width:
+                                j -= width
+                            b = buckets[j]
+                            if not b:
+                                push(active, nd)
+                            b.append(v)
+                bucket.clear()
+                if count == n:
+                    break
         else:
             heap = hubs  # packed entries: (distance << 13) | node;
             # hubs is dead after seeding dist, so reuse it as the heap
